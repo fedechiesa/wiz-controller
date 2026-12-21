@@ -2,7 +2,7 @@
 
 Actualización posterior, 2/12/2026: la fase de [descubrimiento por MAC](DISCOVERY.md) conserva OBS y permite que una captura siga a la misma bombilla cuando se recupera automáticamente su nueva IP. Una sustitución de dispositivo o cambio de dirección sin identidad comprobada no permite reutilizar esa captura. Las notas de validación de esta guía describen la fase inicial de OBS; los resultados actuales están en `VALIDATION.md`.
 
-Implementación en `feature/obs-integration`, desde `main` estable `6e97bc6` (WiZ Controller 2.1). Sin commit ni push ni reemplazo del ejecutable instalado. Esta integración requiere una ejecución futura del código nuevo.
+Implementación en `feature/obs-integration`, desde `main` estable `6e97bc6` (WiZ Controller 2.1). El código fuente previo quedó conservado y publicado en commits de esta rama durante el mantenimiento del 21/12/2026. El ejecutable instalado no se reemplazó; su validación de OBS en una sesión real sigue pendiente.
 
 ## Arquitectura inspeccionada y conservada
 
