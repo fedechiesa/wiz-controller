@@ -1,5 +1,32 @@
 # Validación de WiZ Controller 2.1
 
+## Descubrimiento e identidad · 2 de diciembre de 2026
+
+- **152 tests aprobados, sin omisiones**, con `WIZ_GUI_TESTS=1` y `WIZ_NATIVE_TESTS=1`. Se incluyen descubrimiento simulado, MAC/persistencia, recuperación, escenas, OBS, widgets con runtime falso y API nativa de bandeja/atajos/instancia única. No se enviaron ajustes reales a bombillas en los tests.
+- El transporte UDP de los tests valida que solo se consultan `getPilot` y `getSystemConfig`. Se prueban límites de concurrencia/ritmo, fallas de socket, virtuales, túnel explícito, falta de respuestas, identidades ambiguas, cancelación y cierre.
+- Los widgets liberan referencias y variables Tk en su hilo propietario antes de las pruebas nativas posteriores. Esto corrigió una interferencia entre tests que hacía fallar por timeout la inicialización de bandeja; el test nativo aislado pasaba. La pasada completa final también pasó, sin ampliar sus timeouts ni omitirlo.
+- **Prueba real de lectura final:** dos bombillas encontradas por broadcast Ethernet en aproximadamente 0,9 s; 4 consultas, 2 datagramas válidos, 0 inválidos y 0 ventanas sin respuesta. WSL no fue necesario. Dos lecturas `getPilot` adicionales verificaron estado y MAC de ambas mediante el servicio de iluminación nuevo, sin ajustes de luz. Los informes privados quedan en `build/network-diagnostics/`, ignorado por Git. No se cambió configuración personal.
+- `compileall`, `pip check` y `git diff --check`: sin errores. El ejemplo JSON sigue siendo válido y OBS permanece desactivado por defecto.
+- Paquete PyInstaller separado en `build/discovery-preview/WiZController`, con la dependencia opcional OBS tomada de una carpeta aislada. Se comprobó que incluye los módulos de descubrimiento/OBS, que el bytecode de 13 módulos propios coincide con el código final y que el PE usa subsistema gráfico sin consola. No se modificó el entorno de ejecución existente ni se reemplazó/ejecutó el paquete instalado. El arranque y conexión desde el binario nuevo quedan pendientes.
+- El ejecutable instalado conserva el SHA-256 histórico `F77D9DEE2DEAF3C448C0309CF4EF59A576EDA8A4D030052FCA9C0A69E5BE0FF6`. Sin commit ni push.
+
+[Auditoría, archivos, decisiones, límites y pasos de prueba](DISCOVERY.md). Los registros de OBS y de la versión estable siguientes corresponden a fases anteriores.
+
+## Fase 1 de OBS · 29 de octubre de 2026
+
+Rama `feature/obs-integration`, basada en `6e97bc6`. Se inspeccionaron entrada, modelos, persistencia, UI, runtime, protocolo WiZ, bandeja, atajos, tests y empaquetado antes de modificar código.
+
+- Suite base: 77 tests descubiertos, 51 aprobados y 26 gráficos/nativos omitidos.
+- Suite con OBS: 107 tests descubiertos, **81 aprobados y 26 omitidos**, incluyendo 30 nuevos de OBS con mocks.
+- `compileall`, `pip check` y `git diff --check`: correctos.
+- La dependencia opcional `websockets==15.0.1` se descargó en `build/obs-validation`, separado del entorno de ejecución existente. Se verificó la construcción del cliente real con la apertura de conexiones bloqueada por un mock.
+- No se abrió otra instancia, no se ejecutaron smoke tests ni API nativas, no se contactó OBS ni bombillas, no se cambiaron configuraciones personales ni el inicio automático y no se generó/reemplazó ningún ejecutable. Sin commit ni push.
+- `lighting.py`, `main.py`, almacenamiento, bandeja, atajos e instancia única permanecen sin cambios. La integración usa el runtime y las colas existentes.
+
+[Diseño, activación, limitaciones y pruebas manuales de OBS pendientes](OBS_INTEGRATION.md). La validación manual histórica siguiente corresponde a la versión estable anterior y no acredita OBS.
+
+## Registro histórico de la versión estable 2.1
+
 Fecha: 22 de octubre de 2026. Entorno: Windows 10 x64 (19045), Python 3.13.3, CustomTkinter 5.2.2, pywizlight 0.6.6, pystray 0.19.5, Pillow 13.0.0 y PyInstaller 6.22.3.
 
 ## Resultado automatizado
@@ -91,4 +118,4 @@ El protocolo de iluminación y las escenas incorporadas se conservaron. Esta con
 4. Migración manual de datos, recuperación de configuraciones inválidas y paquete completo en otro equipo Windows sin Python.
 5. Compatibilidad general con Windows 11: las pruebas de desarrollo se hicieron en Windows 10 x64 y la confirmación manual del usuario no especifica versión.
 
-La vista previa sigue siendo aproximada; una confirmación acredita la respuesta del dispositivo y no una medición de luz. No hay OBS ni eventos de streaming en esta versión. Bandeja y atajos funcionan de forma independiente de esa futura fase.
+La vista previa sigue siendo aproximada; una confirmación acredita la respuesta del dispositivo y no una medición de luz. La versión estable 2.1 validada aquí todavía no incluía OBS; la fase opcional nueva se documenta al inicio de este archivo.

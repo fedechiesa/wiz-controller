@@ -1,0 +1,2 @@
+# Optional OBS integration; base lighting doesn't require this package.
+websockets==15.0.1

@@ -8,15 +8,19 @@ import tkinter as tk
 from tkinter import colorchooser, messagebox
 
 import customtkinter as ctk
-from customtkinter.windows.widgets.scaling.scaling_tracker import ScalingTracker
 
 from .integrations import WindowsAutostart
 from .desktop import DesktopServices
 from .desktop_actions import DesktopAction
+from .discovery_controller import DiscoveryController
+from .discovery_ui import DiscoveryPanel
 from .paths import resource_path
-from .models import AppConfig, BulbConfig, LightSetting, Scene, builtin_scenes
+from .models import AppConfig, BulbConfig, LightSetting, OBSConfig, Scene, builtin_scenes
+from .obs import OBSEvent
+from .obs_automation import OBSAutomation
 from .runtime import LightingRuntime
 from .storage import Storage
+from .widgets import OptionMenu
 
 LOGGER = logging.getLogger(__name__)
 TEXT = "#F0F1FA"
@@ -60,15 +64,6 @@ def label(parent, text, size=13, color=TEXT, bold=False, **kwargs):
                         font=("Segoe UI", size, "bold" if bold else "normal"), **kwargs)
 
 
-class OptionMenu(ctk.CTkOptionMenu):
-    def destroy(self):
-        # CTk 5.2.2 DropdownMenu.destroy forgets its scaling callback. Without
-        # this cleanup changing scale after page navigation calls dead Tk menus.
-        menu = self._dropdown_menu
-        ScalingTracker.remove_widget(menu._set_scaling, menu)
-        super().destroy()
-
-
 def merge_request(previous, action, kwargs):
     """Keep the latest intent without losing a queued color when brightness changes."""
     if previous and action == "on":
@@ -105,7 +100,8 @@ class BulbCard(ctk.CTkFrame):
         self.name.grid(row=1, column=0, sticky="ew", padx=15, pady=(3, 0))
         self.name.bind("<Return>", lambda event: app.rename_bulb(bulb.id, self.name.get()))
         self.name.bind("<FocusOut>", lambda event: app.rename_bulb(bulb.id, self.name.get()))
-        label(self, f"{bulb.ip}  ·  WiZ / LAN", 11, MUTED).grid(row=2, column=0, sticky="w", padx=20)
+        self.address = label(self, app.device_address_text(bulb), 11, MUTED)
+        self.address.grid(row=2, column=0, sticky="w", padx=20)
 
         self.visual = tk.Canvas(self, height=88, bg=app.panel, highlightthickness=0)
         self.visual.grid(row=3, column=0, sticky="ew", padx=20, pady=(7, 0))
@@ -222,8 +218,15 @@ class WizController(ctk.CTk):
         self.sequence = 0
         self.global_color = (145, 45, 255)
         self.active_scene = None
+        self._startup_scene_pending = None
         self.cards = {}
         self.integration_requests = Queue()
+        self.obs_events = Queue()
+        self.obs_generation = 0
+        self.obs_message = "OBS desactivado."
+        self.obs_automation = OBSAutomation(self)
+        self.discovery = DiscoveryController(self, enabled=network_enabled and self.runtime is not None)
+        self.discovery_panel = None
         self.instance = instance
         self.desktop = None
         self._toggle_pending = False
@@ -320,7 +323,10 @@ class WizController(ctk.CTk):
         header.grid(row=0, column=0, sticky="ew", pady=(0, 18))
         self.page_title = label(header, "Tu setup, en otra luz.", 27, bold=True)
         self.page_title.pack(side="left")
-        self.button(header, "↻  Reconectar", self.refresh_all, secondary=True, width=125).pack(side="right")
+        self.button(header, "↻  Reconectar", self.reconnect_lights, secondary=True, width=125).pack(side="right")
+        self.search_button = self.button(header, "Buscar bombillas", self.discovery.start, secondary=True, width=145,
+                                         state="normal" if self.discovery.enabled else "disabled")
+        self.search_button.pack(side="right", padx=8)
         self.connection_text = label(header, "●  Sin consultar", 11, MUTED)
         self.connection_text.pack(side="right", padx=14)
         self.body = ctk.CTkScrollableFrame(content, fg_color="transparent", corner_radius=0,
@@ -514,6 +520,8 @@ class WizController(ctk.CTk):
             self.notify("Modo de prueba de interfaz: no se envían órdenes a las bombillas.")
             return
         if action != "refresh":
+            self._startup_scene_pending = None
+            self.obs_automation.invalidate_capture()
             self._toggle_pending = False
             self.cancel_sliders(key)
             if action != "scene":
@@ -536,7 +544,8 @@ class WizController(ctk.CTk):
         self.actions[key] = action
         self.active_requests[key] = (action, kwargs)
         self.errors.pop(key, None)
-        self.futures[key] = self.runtime.submit(key, bulb.ip, self.sequence, action, **kwargs)
+        identity = {"expected_mac": bulb.mac} if bulb.mac else {}
+        self.futures[key] = self.runtime.submit(key, bulb.ip, self.sequence, action, **kwargs, **identity)
         self.notify(f"{'Consultando' if action == 'refresh' else 'Aplicando ajuste a'} {bulb.name}…")
         self.update_indicators()
 
@@ -552,6 +561,9 @@ class WizController(ctk.CTk):
                 if self.inflight.get(result.bulb_id) != (result.token, result.ip):
                     continue
                 key = result.bulb_id
+                if getattr(self, "discovery", None):
+                    self.discovery.observe_result(result)
+                self.obs_automation.on_result(result)
                 self.inflight.pop(key, None)
                 self.active_requests.pop(key, None)
                 self.futures.pop(key, None)
@@ -587,6 +599,21 @@ class WizController(ctk.CTk):
             self.handle_desktop_action(action)
             if self.closing:
                 return
+        while True:
+            try:
+                event = self.obs_events.get_nowait()
+            except Empty:
+                break
+            self.handle_obs_event(event)
+        if getattr(self, "discovery", None):
+            self.discovery.poll()
+        startup = getattr(self, "_startup_scene_pending", None)
+        if (startup and not (self.inflight or self.waiting or self.slider_jobs)
+                and all(self.available.get(b.id) and b.id in self.states and b.id not in self.errors
+                        for b in self.config_data.bulbs)):
+            self._startup_scene_pending = None
+            self.apply_scene(startup)
+        self.obs_automation.tick()
         if self._background_requested:
             if self.desktop and self.desktop.tray_ready:
                 self._background_requested = False
@@ -664,6 +691,8 @@ class WizController(ctk.CTk):
         count = sum(value is True for value in self.available.values())
         if self.inflight:
             text, color = f"●  {len(self.inflight)} en proceso", AMBER
+        elif self.discovery.running:
+            text, color = "●  Buscando bombillas…", AMBER
         elif count == 2:
             text, color = "●  2 / 2 conectadas", GREEN
         elif self.available:
@@ -677,19 +706,70 @@ class WizController(ctk.CTk):
             card.render_state()
 
     def start_network(self):
+        self.discovery.start()
+        self.schedule(30_000, self.discovery.maintenance)
         if self.config_data.startup_scene in self.all_scenes():
-            self.apply_scene(self.config_data.startup_scene)
-        else:
-            if self.config_data.startup_scene:
-                self.notify("La escena de inicio no existe. Elegí otra en Settings.", error=True)
-            self.refresh_all()
+            self._startup_scene_pending = self.config_data.startup_scene
+        elif self.config_data.startup_scene:
+            self.notify("La escena de inicio no existe. Elegí otra en Settings.", error=True)
+        self.refresh_all()
+        self.configure_obs()
+
+    def configure_obs(self):
+        self.obs_generation += 1
+        self.obs_automation.reset()
+        self.obs_message = "Conectando con OBS…" if self.config_data.obs.enabled else "OBS desactivado."
+        if self.network_enabled and self.runtime:
+            self.runtime.configure_obs(self.config_data.obs, self.obs_events, self.obs_generation)
+
+    def handle_obs_event(self, event):
+        if (not isinstance(event, OBSEvent) or event.generation != self.obs_generation
+                or not self.config_data.obs.enabled or not self.network_enabled or self.closing):
+            return
+        if event.kind == "stream" and type(event.value) is bool:
+            self.obs_automation.set_streaming(event.value)
+            self.obs_message = "OBS: transmisión en curso." if event.value else "OBS: sin transmisión."
+        elif event.kind in {"status", "error"}:
+            self.obs_message = event.value
+        if self.current_page == "Integraciones":
+            self.obs_status.configure(text=self.obs_message)
+        if event.kind == "error":
+            LOGGER.warning("%s", self.obs_message)
+            self.notify(self.obs_message, error=True)
 
     def refresh_all(self):
         self.request_all("refresh")
 
+    def reconnect_lights(self):
+        self.refresh_all()
+        self.discovery.start()
+
     def periodic_refresh(self):
         self.refresh_all()
         self.schedule(12_000, self.periodic_refresh)
+
+    @staticmethod
+    def device_address_text(bulb):
+        return f"{bulb.ip} · MAC {bulb.mac}" if bulb.mac else f"{bulb.ip} · WiZ / sin identificar"
+
+    def device_address_changed(self, bulb):
+        card = self.cards.get(bulb.id)
+        if card:
+            card.bulb = bulb
+            card.address.configure(text=self.device_address_text(bulb))
+            card.render_state()
+        if self.current_page == "Settings" and bulb.id in self.settings_bulbs:
+            entry = self.settings_bulbs[bulb.id][1]
+            entry.delete(0, "end")
+            entry.insert(0, bulb.ip)
+
+    def refresh_discovery_view(self):
+        if self.closing:
+            return
+        if self.current_page == "Settings" and self.discovery_panel and self.discovery_panel.winfo_exists():
+            self.discovery_panel.render()
+        self.search_button.configure(state="disabled" if self.discovery.running or not self.discovery.enabled else "normal")
+        self.update_indicators()
 
     def apply_scene(self, name):
         scene = self.all_scenes().get(name)
@@ -730,14 +810,21 @@ class WizController(ctk.CTk):
         # Write the rename first so startup references never point to a missing scene.
         self.storage.save_scenes(scenes)
         self.custom_scenes = scenes
-        if original and self.config_data.startup_scene == original:
-            config = replace(self.config_data, startup_scene=scene.name)
+        if original and (self.config_data.startup_scene == original or self.config_data.obs.scene == original):
+            config = replace(self.config_data,
+                             startup_scene=scene.name if self.config_data.startup_scene == original else self.config_data.startup_scene,
+                             obs=replace(self.config_data.obs, scene=scene.name) if self.config_data.obs.scene == original else self.config_data.obs)
             self.storage.save_config(config)
             self.config_data = config
+            if self._startup_scene_pending == original:
+                self._startup_scene_pending = scene.name
         self.show_page("Escenas")
         self.notify(f"Escena «{scene.name}» guardada localmente.")
 
     def delete_scene(self, name):
+        if self.config_data.obs.scene == name:
+            self.notify("Elegí otra escena en Integraciones antes de eliminar la escena asociada a OBS.", error=True)
+            return
         if not messagebox.askyesno("Eliminar escena", f"¿Eliminar «{name}»?", parent=self):
             return
         try:
@@ -745,6 +832,7 @@ class WizController(ctk.CTk):
                 config = replace(self.config_data, startup_scene=None)
                 self.storage.save_config(config)
                 self.config_data = config
+                self._startup_scene_pending = None
             scenes = {key: value for key, value in self.custom_scenes.items() if key != name}
             self.storage.save_scenes(scenes)
             self.custom_scenes = scenes
@@ -824,8 +912,10 @@ class WizController(ctk.CTk):
               11, MUTED, wraplength=700, justify="left").grid(row=8, column=0, columnspan=2, sticky="w", padx=24, pady=(10, 5))
         label(daily, self.desktop_message, 11, MUTED, wraplength=700, justify="left").grid(row=9, column=0, columnspan=2, sticky="w", padx=24, pady=8)
         self.button(daily, "Guardar configuración", self.save_settings, width=210).grid(row=10, column=0, columnspan=2, sticky="w", padx=24, pady=(5, 20))
+        self.discovery_panel = DiscoveryPanel(self.body, self)
+        self.discovery_panel.grid(row=2, column=0, sticky="ew", pady=(16, 0))
         label(self.body, f"ARCHIVOS LOCALES\n{self.storage.directory}\nconfig.json  ·  scenes.json  ·  controller.log", 12, MUTED,
-              anchor="w", justify="left", wraplength=750).grid(row=2, column=0, sticky="ew", padx=4, pady=20)
+              anchor="w", justify="left", wraplength=750).grid(row=3, column=0, sticky="ew", padx=4, pady=20)
 
     def setting_menu(self, parent, row, col, title, values, value):
         label(parent, title, 10, MUTED, True).grid(row=row, column=col, sticky="w", padx=(0, 12), pady=(0, 5))
@@ -839,11 +929,14 @@ class WizController(ctk.CTk):
     def save_settings(self):
         try:
             config = AppConfig(
-                bulbs=[BulbConfig(key, entries[0].get(), entries[1].get().strip()) for key, entries in self.settings_bulbs.items()],
+                bulbs=[BulbConfig(key, entries[0].get(), entries[1].get().strip(),
+                                  next(b.mac for b in self.config_data.bulbs if b.id == key))
+                       for key, entries in self.settings_bulbs.items()],
                 startup_scene=None if self.startup_choice.get() == "Sin escena" else self.startup_choice.get(),
                 accent=self.accent_choice.get(), palette=self.palette_choice.get(), scale=int(self.scale_choice.get().rstrip("%")),
                 tray_enabled=self.tray_var.get(), close_to_tray=self.close_to_tray_var.get(),
-                hotkeys_enabled=self.hotkeys_var.get(), hotkeys={name: entry.get().strip() for name, entry in self.hotkey_entries.items()})
+                hotkeys_enabled=self.hotkeys_var.get(), hotkeys={name: entry.get().strip() for name, entry in self.hotkey_entries.items()},
+                obs=self.config_data.obs)
             autostart = self.autostart_var.get()
             self.storage.save_config(config)
         except (ValueError, OSError) as error:
@@ -857,6 +950,7 @@ class WizController(ctk.CTk):
                 LOGGER.warning("Autostart failed: %s", error)
                 autostart_error = f"Configuración guardada; no se pudo cambiar el inicio automático: {error}"
         self.cancel_sliders()
+        self.obs_automation.invalidate_capture()
         for future in self.futures.values():
             if future:
                 future.cancel()
@@ -883,23 +977,70 @@ class WizController(ctk.CTk):
         self.notify(autostart_error or "Configuración guardada. Se actualizarán los estados por LAN.", error=bool(autostart_error))
 
     def build_integrations(self):
-        label(self.body, "Bandeja y atajos se configuran en Settings. Las integraciones de streaming quedan para otra fase.",
-              13, MUTED, anchor="w", wraplength=750).grid(row=0, column=0, sticky="ew", pady=(0, 18))
+        panel = ctk.CTkFrame(self.body, fg_color=self.panel, corner_radius=14)
+        panel.grid(row=0, column=0, sticky="ew", pady=(0, 18))
+        panel.grid_columnconfigure(1, weight=1)
+        label(panel, "OBS Studio · WebSocket v5", 20, bold=True).grid(
+            row=0, column=0, columnspan=2, sticky="w", padx=22, pady=(18, 8))
+        self.obs_enabled_var = tk.BooleanVar(value=self.config_data.obs.enabled)
+        ctk.CTkCheckBox(panel, text="Activar integración con OBS", variable=self.obs_enabled_var,
+                       fg_color=self.accent, text_color=TEXT).grid(
+                           row=1, column=0, columnspan=2, sticky="w", padx=22, pady=8)
+        self.obs_entries = {}
+        for row, (key, title, value) in enumerate([
+            ("host", "Servidor", self.config_data.obs.host),
+            ("port", "Puerto", str(self.config_data.obs.port)),
+            ("password_env", "Variable de contraseña", self.config_data.obs.password_env),
+        ], 2):
+            label(panel, title, 12, MUTED).grid(row=row, column=0, sticky="w", padx=22, pady=6)
+            entry = ctk.CTkEntry(panel, height=34, fg_color=self.bg, border_color=self.border)
+            entry.insert(0, value)
+            entry.grid(row=row, column=1, sticky="ew", padx=22, pady=6)
+            self.obs_entries[key] = entry
+        self.obs_scene_choice = self.setting_menu(panel, 5, 1, "ESCENA WiZ AL TRANSMITIR",
+                                                  ["Sin escena"] + list(self.all_scenes()),
+                                                  self.config_data.obs.scene or "Sin escena")
+        label(panel, "La contraseña se lee del entorno; no se guarda en JSON.\nAl terminar se restaura el estado previo disponible por canal.\nInstalá requirements-obs.txt antes de activar. Bandeja y atajos se configuran en Settings.",
+              12, MUTED, wraplength=700, justify="left").grid(
+                  row=7, column=0, columnspan=2, sticky="w", padx=22, pady=10)
+        self.obs_status = label(panel, self.obs_message, 12, MUTED, wraplength=700, justify="left")
+        self.obs_status.grid(row=8, column=0, columnspan=2, sticky="w", padx=22, pady=8)
+        self.button(panel, "Guardar integración OBS", self.save_obs_settings, width=220).grid(
+            row=9, column=0, columnspan=2, sticky="w", padx=22, pady=(5, 20))
         for index, (title, detail) in enumerate([
-            ("OBS Studio", "Pendiente · obs-websocket y activación por estado de streaming."),
             ("Atajos globales", "Disponible en Windows · RegisterHotKey sin hooks. Activación y combinaciones en Settings."),
             ("Bandeja del sistema", "Disponible en Windows · abrir, encender, apagar, aplicar escenas o salir desde el ícono."),
-            ("Eventos del stream", "Pendiente · adaptadores para eventos y alertas de tu plataforma."),
         ]):
             card = ctk.CTkFrame(self.body, fg_color=self.panel, corner_radius=14)
             card.grid(row=index + 1, column=0, sticky="ew", pady=6)
             label(card, title, 19, bold=True).pack(anchor="w", padx=22, pady=(17, 4))
             label(card, detail, 12, MUTED, wraplength=700, justify="left").pack(anchor="w", padx=22, pady=(0, 18))
 
+    def save_obs_settings(self):
+        try:
+            obs = OBSConfig(enabled=self.obs_enabled_var.get(),
+                            host=self.obs_entries["host"].get().strip(),
+                            port=int(self.obs_entries["port"].get().strip()),
+                            password_env=self.obs_entries["password_env"].get().strip(),
+                            scene=None if self.obs_scene_choice.get() == "Sin escena" else self.obs_scene_choice.get())
+            if obs.scene is not None and obs.scene not in self.all_scenes():
+                raise ValueError("La escena WiZ asociada a OBS no existe.")
+            config = replace(self.config_data, obs=obs)
+            self.storage.save_config(config)
+        except (ValueError, OSError) as error:
+            self.notify(str(error), error=True)
+            return
+        self.config_data = config
+        self.configure_obs()
+        self.obs_status.configure(text=self.obs_message)
+        self.notify("Integración OBS guardada. Al reconfigurar se descarta la captura anterior sin cambiar las luces.")
+
     def close_app(self):
         if self.closing:
             return
         self.closing = True
+        self.discovery.close()
+        self.obs_automation.reset()
         if self.desktop:
             self.desktop.stop()
         for dialog in list(self._dialogs):

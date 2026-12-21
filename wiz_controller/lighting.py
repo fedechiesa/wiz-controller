@@ -2,9 +2,9 @@
 import asyncio
 from dataclasses import dataclass
 
-from pywizlight import PilotBuilder, wizlight
+from pywizlight import PilotBuilder, PilotParser, wizlight
 
-from .models import LightSetting
+from .models import LightSetting, normalize_mac
 
 
 @dataclass(frozen=True)
@@ -14,6 +14,7 @@ class BulbState:
     rgb: tuple[int, int, int] | None
     kelvin: int | None
     warm_white: int | None = None
+    mac: str | None = None
 
     def as_setting(self):
         if self.brightness is None or (self.rgb is None and self.kelvin is None):
@@ -31,6 +32,12 @@ class UnconfirmedError(Exception):
         self.state = state
 
 
+class DeviceIdentityError(Exception):
+    def __init__(self, state):
+        super().__init__("La identidad de esta IP no coincide con la bombilla vinculada. Se interrumpió la operación y se buscará su dirección actual.")
+        self.state = state
+
+
 class LightingService:
     def __init__(self, factory=wizlight, timeout=7, settle_delay=0.15):
         self.factory = factory
@@ -38,11 +45,16 @@ class LightingService:
         self.settle_delay = settle_delay
 
     async def _read(self, light):
-        result = await asyncio.wait_for(light.updateState(), self.timeout)
-        # pywizlight 0.6.6 distributions expose either a parser or a list of parsers.
-        parser = result[0] if isinstance(result, (list, tuple)) and result else result
-        if parser is None or not hasattr(parser, "get_state") or parser.get_state() is None:
+        # Read the actual pilot directly. updateState first fetches optional model
+        # metadata on a new client, which can time out before ever reading getPilot.
+        response = await asyncio.wait_for(light.send({"method": "getPilot", "params": {}}), self.timeout)
+        if (not isinstance(response, dict) or "error" in response
+                or response.get("method") != "getPilot" or not isinstance(response.get("result"), dict)
+                or type(response["result"].get("state")) is not bool):
             raise ValueError("La bombilla no devolvió un estado válido.")
+        result = response["result"]
+        parser = PilotParser(result)
+        mac = normalize_mac(result["mac"]) if result.get("mac") is not None else None
         rgb = parser.get_rgb()
         rgb = tuple(rgb) if rgb is not None and all(c is not None for c in rgb) else None
         raw_level = parser.get_brightness()
@@ -51,9 +63,9 @@ class LightingService:
         if kelvin is not None:
             rgb = None
         return BulbState(parser.get_state(), round(raw_level * 100 / 255) if raw_level is not None else None,
-                         rgb, kelvin, parser.get_warm_white())
+                         rgb, kelvin, parser.get_warm_white(), mac)
 
-    async def execute(self, ip, action="refresh", *, rgb=None, brightness=70, setting=None):
+    async def execute(self, ip, action="refresh", *, rgb=None, brightness=70, setting=None, expected_mac=None):
         if action not in {"refresh", "on", "off", "brightness", "color", "scene"}:
             raise ValueError("Acción de iluminación desconocida.")
         if action in {"color", "scene", "brightness"}:
@@ -64,6 +76,12 @@ class LightingService:
         light = self.factory(ip)
         try:
             expected = {}
+            if expected_mac is not None:
+                expected_mac = normalize_mac(expected_mac)
+                if action != "refresh":
+                    before = await self._read(light)
+                    if before.mac != expected_mac:
+                        raise DeviceIdentityError(before)
             if action != "refresh":
                 if action == "off" or (action == "scene" and not setting.power):
                     command = light.turn_off()
@@ -85,9 +103,13 @@ class LightingService:
                 await asyncio.wait_for(command, self.timeout)
                 await asyncio.sleep(self.settle_delay)
             state = await self._read(light)
+            if expected_mac is not None and state.mac != expected_mac:
+                raise DeviceIdentityError(state)
             if not self._matches(state, action, brightness, setting, expected):
                 await asyncio.sleep(self.settle_delay)
                 state = await self._read(light)
+                if expected_mac is not None and state.mac != expected_mac:
+                    raise DeviceIdentityError(state)
                 if not self._matches(state, action, brightness, setting, expected):
                     raise UnconfirmedError(state)
             return state

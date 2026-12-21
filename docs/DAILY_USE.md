@@ -1,5 +1,13 @@
 # Guía de uso diario · WiZ Controller 2.1
 
+## Buscar y recuperar bombillas
+
+La versión con descubrimiento busca automáticamente al abrir. **Buscar bombillas**, en el encabezado o Settings, permite repetirlo y ver IP/MAC, vincular cada resultado a un canal y consultar/copiar el diagnóstico. **Reconectar** también inicia búsqueda. Para una configuración antigua sin MAC cuyas IP ya cambiaron, elegí los canales una vez; luego las nuevas direcciones se recuperan por identidad conservando nombres y escenas. La entrada de IPv4 manual continúa en Settings. No se ajusta firewall/router automáticamente. [Límites y diagnóstico de redes mesh, virtuales y UDP](DISCOVERY.md).
+
+La escena de inicio espera una lectura confirmada de ambas luces. Una acción manual cancela esa espera. La recuperación de conexión no vuelve a ejecutar la escena de inicio después de que ya se aplicó o canceló.
+
+La rama de integración OBS Fase 1 agrega una opción desactivada por defecto en **Integraciones**: escena WiZ al transmitir y restauración del estado previo disponible al terminar. Requiere la dependencia opcional y un servidor WebSocket v5. Desactivar/reconfigurar OBS o salir descarta la captura sin restaurar luces. [Activación, límites y pruebas pendientes](OBS_INTEGRATION.md). No cambia automáticamente el ejecutable que ya estás usando.
+
 La versión 2.1 fue validada manualmente en Windows: conexión y control de ambas bombillas, brillo, colores, escenas, apertura del ejecutable y atajos globales. El usuario confirmó estabilidad de la interfaz y la iluminación. Inicio tras entrar a Windows, escenarios específicos de juegos y recuperación de la bandeja no se consideran confirmados por esa validación.
 
 ## Abrir y recuperar la ventana
