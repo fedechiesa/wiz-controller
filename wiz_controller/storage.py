@@ -71,6 +71,16 @@ class Storage:
         return self._read("config.json", AppConfig, AppConfig.from_dict)
 
     def save_config(self, config):
+        # Preserve the old IP-only configuration once before learning identities.
+        # This also gives an explicit rollback source for an older executable.
+        original_path = self.directory / "config.json"
+        backup_name = "config.before-device-identity.json"
+        if ("config.json" not in self.protected and any(b.mac for b in config.bulbs)
+                and original_path.exists() and not (self.directory / backup_name).exists()):
+            original = json.loads(original_path.read_text(encoding="utf-8-sig"))
+            previous = AppConfig.from_dict(original)
+            if not any(b.mac for b in previous.bulbs):
+                self._write(backup_name, original)
         self._write("config.json", config.to_dict())
 
     def load_scenes(self):

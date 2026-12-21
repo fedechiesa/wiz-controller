@@ -1,6 +1,7 @@
 """Validated local configuration and scene definitions. No UI or network I/O."""
 from dataclasses import asdict, dataclass, field
 from ipaddress import IPv4Address
+import re
 
 from .hotkeys import DEFAULT_HOTKEYS, validate_bindings
 
@@ -17,16 +18,28 @@ def name_text(value, label="Nombre"):
     return value.strip()
 
 
+def normalize_mac(value):
+    if not isinstance(value, str) or not re.fullmatch(r"(?:[0-9a-fA-F]{12}|(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2})", value):
+        raise ValueError("Identificador MAC inválido.")
+    value = value.replace(":", "").replace("-", "").lower()
+    if value in {"000000000000", "ffffffffffff"} or int(value[:2], 16) & 1:
+        raise ValueError("Se necesita una MAC individual válida.")
+    return value
+
+
 @dataclass(frozen=True)
 class BulbConfig:
     id: str
     name: str
     ip: str
+    mac: str | None = None
 
     def __post_init__(self):
         if self.id not in ("bulb1", "bulb2"):
             raise ValueError("Identificador de bombilla inválido.")
         object.__setattr__(self, "name", name_text(self.name))
+        if self.mac is not None:
+            object.__setattr__(self, "mac", normalize_mac(self.mac))
         try:
             address = IPv4Address(self.ip)
         except (ValueError, TypeError) as error:
@@ -101,6 +114,28 @@ def builtin_scenes():
 
 
 @dataclass
+class OBSConfig:
+    enabled: bool = False
+    host: str = "127.0.0.1"
+    port: int = 4455
+    scene: str | None = None
+    password_env: str = "WIZ_OBS_PASSWORD"
+
+    def __post_init__(self):
+        if type(self.enabled) is not bool:
+            raise ValueError("OBS: activación inválida.")
+        if not isinstance(self.host, str) or not re.fullmatch(r"[a-zA-Z0-9._-]{1,253}", self.host):
+            raise ValueError("OBS: ingresá un hostname o IPv4 sin protocolo ni ruta.")
+        integer(self.port, 1, 65535, "Puerto OBS")
+        if self.scene is not None:
+            self.scene = name_text(self.scene, "Escena OBS")
+        if self.enabled and self.scene is None:
+            raise ValueError("Elegí una escena WiZ para activar OBS.")
+        if not isinstance(self.password_env, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", self.password_env):
+            raise ValueError("OBS: nombre de variable de contraseña inválido.")
+
+
+@dataclass
 class AppConfig:
     # Public defaults are documentation addresses; real devices live in data/config.json.
     bulbs: list[BulbConfig] = field(default_factory=lambda: [
@@ -115,12 +150,16 @@ class AppConfig:
     close_to_tray: bool = True
     hotkeys_enabled: bool = False
     hotkeys: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_HOTKEYS))
+    obs: OBSConfig = field(default_factory=OBSConfig)
 
     def __post_init__(self):
         if len(self.bulbs) != 2 or {bulb.id for bulb in self.bulbs} != {"bulb1", "bulb2"}:
             raise ValueError("Se necesitan las dos bombillas con identificadores únicos.")
         if len({bulb.ip for bulb in self.bulbs}) != 2:
             raise ValueError("Las bombillas deben tener IP diferentes.")
+        macs = [bulb.mac for bulb in self.bulbs if bulb.mac is not None]
+        if len(macs) != len(set(macs)):
+            raise ValueError("Una bombilla no puede estar vinculada a dos canales.")
         if self.startup_scene is not None:
             name_text(self.startup_scene, "Escena de inicio")
         if self.accent not in ("Violeta", "Cian", "Magenta"):
@@ -130,6 +169,8 @@ class AppConfig:
         if any(type(value) is not bool for value in (self.tray_enabled, self.close_to_tray, self.hotkeys_enabled)):
             raise ValueError("Las preferencias de bandeja y atajos deben ser verdaderas o falsas.")
         validate_bindings(self.hotkeys)
+        if not isinstance(self.obs, OBSConfig):
+            raise ValueError("Configuración OBS inválida.")
 
     def to_dict(self):
         return {"version": 1, **asdict(self)}
@@ -140,4 +181,5 @@ class AppConfig:
         if data.pop("version", 1) != 1:
             raise ValueError("Versión de configuración no compatible.")
         data["bulbs"] = [BulbConfig(**bulb) for bulb in data["bulbs"]]
+        data["obs"] = OBSConfig(**data.get("obs", {}))
         return cls(**data)
