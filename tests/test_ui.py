@@ -1,6 +1,7 @@
 """Opt-in real Tk widgets with a fake network worker: WIZ_GUI_TESTS=1."""
 from concurrent.futures import Future
 from dataclasses import replace
+import gc
 import os
 from queue import Queue
 import time
@@ -10,6 +11,8 @@ from unittest.mock import patch
 from tests.support import TestDirectory
 from wiz_controller.lighting import BulbState
 from wiz_controller.models import AppConfig, LightSetting, Scene
+from wiz_controller.discovery import DiscoveredDevice, DiscoveryReport
+from wiz_controller.discovery_worker import DiscoveryEvent
 from wiz_controller.runtime import Result
 from wiz_controller.storage import Storage
 from wiz_controller.ui import SceneEditor, WizController
@@ -42,7 +45,12 @@ class DesktopTests(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        cls.app.close_app()
+        app, cls.app = cls.app, None
+        app.close_app()
+        del app
+        # Finalize Tk variables on their owning thread before later native tray
+        # tests can trigger cyclic GC in a worker without a Tk mainloop.
+        gc.collect()
         cls.autostart_patch.stop()
         cls.temp.cleanup()
 
@@ -59,9 +67,13 @@ class DesktopTests(unittest.TestCase):
         app.available.clear()
         app.errors.clear()
         app._toggle_pending = False
+        app._startup_scene_pending = None
         app.desktop_errors.clear()
         app.custom_scenes.clear()
         app.config_data = AppConfig()
+        app.discovery.report = None
+        app.discovery.pending = None
+        app.discovery.learned.clear()
         app.show_page("Dashboard")
         app.update()
 
@@ -84,6 +96,52 @@ class DesktopTests(unittest.TestCase):
         self.pump(0.42)
         self.assertEqual(len(self.worker.calls), 1)
         self.assertEqual(self.worker.calls[0][4]["brightness"], 89)
+
+    def test_discovery_lists_devices_and_binds_default_channels_with_mock_network(self):
+        app = self.app
+        app.show_page("Settings")
+        found = [DiscoveredDevice("9877d5000001", "192.0.2.4", "test", "getPilot"),
+                 DiscoveredDevice("9877d5000002", "192.0.2.5", "test", "getPilot")]
+        app.discovery.events.put(DiscoveryEvent(app.discovery.generation, "finished", DiscoveryReport(devices=found)))
+        app.discovery.poll()
+        app.update()
+        self.assertEqual([b.ip for b in app.config_data.bulbs], ["192.0.2.4", "192.0.2.5"])
+        self.assertEqual(len(app.discovery_panel.devices.winfo_children()), 2)
+        self.assertEqual(app.storage.load_config().bulbs, app.config_data.bulbs)
+        self.assertTrue(all(call[3] == "refresh" for call in self.worker.calls))
+        self.assertTrue(all("expected_mac" in call[4] for call in self.worker.calls))
+        with patch.object(app, "clipboard_clear"), patch.object(app, "clipboard_append") as clipboard:
+            app.discovery_panel.copy_diagnostics()
+        self.assertIn("MAC 9877d5000001", clipboard.call_args.args[0])
+
+    def test_general_settings_keep_device_identity_and_update_card_address(self):
+        app = self.app
+        bulb = replace(app.config_data.bulbs[0], mac="9877d5000001")
+        app.config_data = replace(app.config_data, bulbs=[bulb, app.config_data.bulbs[1]])
+        app.show_page("Settings")
+        entry = app.settings_bulbs["bulb1"][1]
+        entry.delete(0, "end")
+        entry.insert(0, "192.0.2.20")
+        app.save_settings()
+        self.assertEqual(app.config_data.bulbs[0].mac, bulb.mac)
+        app.show_page("Dashboard")
+        self.assertIn("192.0.2.20", app.cards["bulb1"].address.cget("text"))
+        self.assertIn(bulb.mac, app.cards["bulb1"].address.cget("text"))
+
+    def test_startup_scene_waits_for_fresh_confirmed_reads(self):
+        self.app.config_data = replace(self.app.config_data, startup_scene="Gaming")
+        self.app.start_network()
+        self.assertEqual([call[3] for call in self.worker.calls], ["refresh", "refresh"])
+        self.respond(0, state=BulbState(True, 40, None, 2700))
+        self.assertEqual(len(self.worker.calls), 2)
+        self.respond(1, state=BulbState(True, 45, None, 4000))
+        self.assertEqual([call[3] for call in self.worker.calls[2:]], ["scene", "scene"])
+        self.assertIsNone(self.app._startup_scene_pending)
+
+    def test_explicit_action_cancels_pending_startup_scene(self):
+        self.app._startup_scene_pending = "Gaming"
+        self.app.request("bulb1", "off")
+        self.assertIsNone(self.app._startup_scene_pending)
 
     def test_failed_action_never_shows_confirmed_power(self):
         self.app.request("bulb1", "on")

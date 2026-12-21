@@ -5,7 +5,7 @@ import logging
 from queue import Queue
 import threading
 
-from .lighting import BulbState, LightingService, UnconfirmedError
+from .lighting import BulbState, DeviceIdentityError, LightingService, UnconfirmedError
 
 LOGGER = logging.getLogger(__name__)
 
@@ -28,6 +28,8 @@ class LightingRuntime:
         self.loop = asyncio.new_event_loop()
         self._locks = {}
         self._closed = False
+        self._obs_lock = None
+        self._obs_task = None
         self.thread = threading.Thread(target=self._run, name="wiz-network", daemon=True)
         self.thread.start()
 
@@ -49,13 +51,29 @@ class LightingRuntime:
             return
         return asyncio.run_coroutine_threadsafe(self._execute(bulb_id, ip, token, action, kwargs), self.loop)
 
+    def configure_obs(self, config, events, generation):
+        if not self._closed:
+            return asyncio.run_coroutine_threadsafe(self._configure_obs(config, events, generation), self.loop)
+
+    async def _configure_obs(self, config, events, generation):
+        from .obs import OBSClient
+        if self._obs_lock is None:
+            self._obs_lock = asyncio.Lock()
+        async with self._obs_lock:
+            if self._obs_task is not None:
+                self._obs_task.cancel()
+                await asyncio.gather(self._obs_task, return_exceptions=True)
+                self._obs_task = None
+            if config.enabled and not self._closed:
+                self._obs_task = asyncio.create_task(OBSClient(config, events, generation).run())
+
     async def _execute(self, bulb_id, ip, token, action, kwargs):
         lock = self._locks.setdefault(ip, asyncio.Lock())
         async with lock:
             try:
                 state = await self.service.execute(ip, action, **kwargs)
                 self.results.put(Result(bulb_id, ip, token, action, state, reachable=True))
-            except UnconfirmedError as error:
+            except (UnconfirmedError, DeviceIdentityError) as error:
                 LOGGER.warning("Unconfirmed %s on %s", action, ip)
                 self.results.put(Result(bulb_id, ip, token, action, error.state, str(error), True))
             except Exception as error:

@@ -1,5 +1,9 @@
 # Build de Windows · WiZ Controller 2.1
 
+La validación de descubrimiento del 2/12/2026 generó una copia separada en `build/discovery-preview/WiZController`, sin tocar `dist/WiZController` ni el proceso instalado. Para repetir un build aislado, se pueden pasar `--distpath build/discovery-preview --workpath build/pyinstaller-discovery` a PyInstaller con este mismo `.spec`. La carpeta completa sigue siendo la unidad de distribución. Los módulos nuevos de descubrimiento se recopilan por sus imports; la enumeración usa la API de Windows mediante ctypes, sin una dependencia adicional.
+
+Para una compilación futura con OBS, instalá también `requirements-obs.txt` en el entorno de build antes de ejecutar PyInstaller. La importación diferida de `websockets.asyncio.client` permite recopilarlo cuando está instalado; su inclusión y conexión en el paquete todavía requieren validación manual. Un paquete sin esa dependencia conserva el control de luces y avisa al intentar activar OBS. No se compiló ni reemplazó el ejecutable durante esta fase.
+
 ## Preparar y compilar
 
 Usá Windows y Python 3.13 de 64 bits. Desde PowerShell en el repositorio:
